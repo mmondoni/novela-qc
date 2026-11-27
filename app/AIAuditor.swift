@@ -72,31 +72,41 @@ final class ScriptParser {
     }
 }
 
-// MARK: - Offline Script x Subtitle Cross-Check
+// MARK: - Offline Script x Subtitle Cross-Check (Contexto / Nomes, nunca ipsis literis)
 
 final class OfflineScriptChecker {
-    private static func tokenize(_ text: String) -> Set<String> {
-        let folded = text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "pt_BR"))
-        let cleaned = folded.map { ($0.isLetter || $0.isNumber) ? $0 : " " }
-        let words = String(cleaned).split(separator: " ").map(String.init).filter { $0.count >= 4 }
-        return Set(words)
-    }
-
     static func compare(subtitles: [RawSubtitle], episodeScript: String) -> [AISubtitleIssue] {
-        let scriptWords = tokenize(episodeScript)
-        guard scriptWords.count >= 10 else { return [] }
+        // Sem áudio (modo offline), NÃO comparamos frase ipsis literis contra o roteiro,
+        // pois atores adaptam falas em cena ("comprar pão" -> "comprar bolo").
+        // Checamos apenas possíveis erros óbvios de nomes próprios/termos que não existem no roteiro.
+        let lowScript = episodeScript.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "pt_BR"))
+        let suspectPairs: [(wrong: String, expected: String)] = [
+            ("bruna", "bruno"),
+            ("junior", "julia"),
+            ("júnior", "julia"),
+            ("julho", "julia"),
+            ("tago", "tiago"),
+            ("olavo", "vo"),
+            ("luz", "luis"),
+            ("natalia", "natalia")
+        ]
 
         var issues: [AISubtitleIssue] = []
+        var seen = Set<String>()
         for sub in subtitles {
-            let subWords = tokenize(sub.text)
-            guard subWords.count >= 3 else { continue }
-            let matches = subWords.intersection(scriptWords).count
-            let ratio = Double(matches) / Double(subWords.count)
-            if ratio < 0.25 {
-                issues.append(AISubtitleIssue(
-                    tc: sub.start,
-                    detail: "\"\(sub.text)\" — divergente do roteiro (conferir legenda)"
-                ))
+            let folded = sub.text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "pt_BR"))
+            let tokens = Set(folded.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty })
+            for pair in suspectPairs where pair.wrong != pair.expected {
+                if tokens.contains(pair.wrong) && !lowScript.contains(pair.wrong) && lowScript.contains(pair.expected) {
+                    let key = "\(sub.start)|\(pair.wrong)"
+                    if !seen.contains(key) {
+                        seen.insert(key)
+                        issues.append(AISubtitleIssue(
+                            tc: sub.start,
+                            detail: "\"\(sub.text)\" — possível nome trocado (\"\(pair.wrong)\" não consta no roteiro; conferir se era \"\(pair.expected)\")"
+                        ))
+                    }
+                }
             }
         }
         return issues
@@ -156,8 +166,11 @@ final class GeminiAIAuditor {
            - Efeitos sonoros feitos com a boca pelo diretor (ex.: imitando toque de celular "turururu", "trim", "bzzz", batida na porta).
            - Voz-guia / deixa lida no set por baixo de ligação telefônica ou voice-over, ou voz masculina no lugar de personagem feminina.
            - **REGRA IMPORTANTE:** NÃO sinalize grunhidos, suspiros, respirações, choro, risadas ou reações vocais naturais dos atores em cena! Só sinalize quando for claramente voz de direção/equipe fora de cena ou voz-guia.
-        2. **Legendas queimadas que NÃO batem com o áudio (ou com o roteiro):**
-           - Palavras/frases erradas por transcrição automática (ex: "com drogas" em vez de "com o Bruno", "Não te amo" em vez de "Também te amo", nomes trocados, sentido invertido, falas importantes sem legenda, ou legenda fantasma sem fala no áudio).
+        2. **Legendas queimadas que NÃO batem com o ÁUDIO:**
+           - **REGRA DE OURO (CRUCIAL):** A referência absoluta é SEMPRE o **ÁUDIO (o que o ator realmente falou em cena)**, NUNCA o roteiro *ipsis literis*!
+           - Se o roteiro diz "vou comprar pão", mas em cena o ator falou "vou comprar bolo" e a legenda queimada diz "vou comprar bolo", **ESTÁ 100% CORRETO — NÃO SINALIZE COMO ERRO!**
+           - Use o roteiro APENAS como guia de **contexto, sentido da cena e grafia correta dos nomes próprios** (ex.: Bruno, Natália, Júlia, Marina, José, Tiago, Marta, Teresa, Luís, Felipe, Paulo) para te ajudar a entender o que está sendo dito no áudio.
+           - Só sinalize erro de legenda quando a legenda **NÃO bate com o que foi falado no áudio** (erro de transcrição automática, palavra sem sentido, sentido invertido como "Não te amo" quando falou "Também te amo", nome errado como "Bruna" quando falou "Bruno", fala audível importante sem legenda, ou legenda fantasma sem fala no áudio).
            - Ignore meros artefatos leves de OCR de 1 acento/letra quando a palavra obviamente está certa.
 
         Responda EXCLUSIVAMENTE em JSON válido neste formato exato (sem markdown):

@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import AVFoundation
 import PDFKit
 import UniformTypeIdentifiers
 
@@ -25,11 +26,19 @@ struct PDFKitRepresentedView: NSViewRepresentable {
     }
 }
 
+enum ResultFilter: String {
+    case all = "Total"
+    case critical = "Críticos"
+    case attention = "Atenção"
+    case subtitles = "Legendas"
+}
+
 // MARK: - ViewModel
 
 @MainActor
 final class QCViewModel: ObservableObject {
     @Published var selectedFiles: [URL] = []
+    @Published var thumbnails: [URL: NSImage] = [:]
     @Published var batchTitle: String = "Lote"
     @Published var scriptURL: URL? = nil
     @Published var scriptEpisodeCount: Int = 0
@@ -52,16 +61,18 @@ final class QCViewModel: ObservableObject {
 
     @Published var isRunning: Bool = false
     @Published var progress: Double = 0
-    @Published var statusText: String = "Arraste uma pasta ou clique em Selecionar Pasta"
+    @Published var statusText: String = "Arraste uma pasta ou clique em Pasta / Vídeos"
     @Published var logLines: [String] = []
 
     @Published var results: [EpisodeQCResult] = []
+    @Published var activeFilter: ResultFilter = .all
     @Published var outputFolder: URL? = nil
     @Published var pdfURL: URL? = nil
     @Published var txtURL: URL? = nil
     @Published var whatsappText: String = ""
     @Published var copiedToast: Bool = false
     @Published var isDropTargeted: Bool = false
+    @Published var isScriptDropTargeted: Bool = false
     @Published var selectedTab: Int = 0 // 0 = QC, 1 = PDF, 2 = WhatsApp
     @Published var showIntro: Bool = !UserDefaults.standard.bool(forKey: "NovelaQC.hideIntro")
     @Published var showSettings: Bool = false
@@ -72,6 +83,19 @@ final class QCViewModel: ObservableObject {
 
     var hasApiKey: Bool {
         !geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var filteredResults: [EpisodeQCResult] {
+        switch activeFilter {
+        case .all:
+            return results
+        case .critical:
+            return results.filter { $0.hasCritical }
+        case .attention:
+            return results.filter { $0.hasAttention }
+        case .subtitles:
+            return results.filter { $0.hasSubTypos }
+        }
     }
 
     func selectFolder() {
@@ -160,7 +184,9 @@ final class QCViewModel: ObservableObject {
 
         batchTitle = resolvedTitle
         selectedFiles = found
+        thumbnails = [:]
         results = []
+        activeFilter = .all
         pdfURL = nil
         txtURL = nil
         whatsappText = ""
@@ -168,6 +194,26 @@ final class QCViewModel: ObservableObject {
         progress = 0
         selectedTab = 0
         statusText = found.isEmpty ? "Nenhum arquivo .mp4 encontrado" : "\(found.count) vídeo(s) pronto(s) para QC"
+
+        generateThumbnails(for: found)
+    }
+
+    private func generateThumbnails(for files: [URL]) {
+        Task.detached(priority: .utility) { [weak self] in
+            for url in files {
+                let asset = AVURLAsset(url: url)
+                let gen = AVAssetImageGenerator(asset: asset)
+                gen.appliesPreferredTrackTransform = true
+                gen.maximumSize = CGSize(width: 110, height: 196)
+                let t = CMTime(seconds: 1.0, preferredTimescale: 600)
+                if let cg = try? gen.copyCGImage(at: t, actualTime: nil) {
+                    let img = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                    await MainActor.run {
+                        self?.thumbnails[url] = img
+                    }
+                }
+            }
+        }
     }
 
     func cancel() {
@@ -180,6 +226,7 @@ final class QCViewModel: ObservableObject {
         isRunning = true
         cancelRequested = false
         results = []
+        activeFilter = .all
         logLines = []
         progress = 0
         pdfURL = nil
@@ -285,7 +332,7 @@ final class QCViewModel: ObservableObject {
                 self.progress = 1.0
                 self.statusText = self.cancelRequested
                     ? "Cancelado (\(finalResults.count)/\(total) processados)"
-                    : "Concluído! Veja o PDF ou copie o texto do WhatsApp nas abas acima."
+                    : "Concluído! Clique nos cards acima para filtrar por tipo de erro."
             }
         }
     }
@@ -382,7 +429,7 @@ struct ContentView: View {
                     HStack(spacing: 6) {
                         Text("Novela QC")
                             .font(.system(size: 20, weight: .bold))
-                        Text("v1.1")
+                        Text("v1.2")
                             .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
@@ -441,7 +488,7 @@ struct ContentView: View {
             }
         }
         .padding(16)
-        .frame(minWidth: 780, minHeight: 600)
+        .frame(minWidth: 800, minHeight: 650)
         .sheet(isPresented: $vm.showIntro) {
             IntroOnboardingView(
                 hideOnLaunch: $vm.hideIntroOnLaunch,
@@ -475,7 +522,7 @@ struct ContentView: View {
                     Text(
                         !vm.hasApiKey
                             ? "Dica: para revisão FODA (ouvir Voz do \(vm.directorName), efeitos com a boca e bater legenda × áudio), adicione o Roteiro + sua Gemini API Key."
-                            : "IA ativa! Anexe o Roteiro (.pdf/.txt) abaixo para bater todas as legendas com o texto oficial."
+                            : "IA ativa! Arraste ou anexe o Roteiro (.pdf/.txt) abaixo como guia de contexto e nomes."
                     )
                     .font(.system(size: 11))
                     Spacer()
@@ -490,7 +537,7 @@ struct ContentView: View {
                 .cornerRadius(8)
             }
 
-            // Drop Zone
+            // Video Drop Zone WITH Thumbnail Strip
             ZStack {
                 RoundedRectangle(cornerRadius: 10)
                     .strokeBorder(
@@ -502,22 +549,68 @@ struct ContentView: View {
                             .fill(vm.isDropTargeted ? Color.accentColor.opacity(0.08) : Color(NSColor.controlBackgroundColor))
                     )
 
-                VStack(spacing: 5) {
-                    Image(systemName: vm.selectedFiles.isEmpty ? "film.stack" : "checkmark.circle.fill")
-                        .font(.system(size: 22))
-                        .foregroundColor(vm.selectedFiles.isEmpty ? .secondary : .green)
-                    Text(vm.selectedFiles.isEmpty ? "Arraste a pasta dos episódios (.mp4) ou o Roteiro (.pdf) aqui" : "\(vm.batchTitle) — \(vm.selectedFiles.count) episódio(s)")
-                        .font(.system(size: 13, weight: .medium))
-                    if !vm.selectedFiles.isEmpty {
-                        Text(vm.selectedFiles.prefix(6).map { $0.lastPathComponent }.joined(separator: ", ") + (vm.selectedFiles.count > 6 ? " ..." : ""))
+                if vm.selectedFiles.isEmpty {
+                    VStack(spacing: 6) {
+                        Image(systemName: "film.stack")
+                            .font(.system(size: 26))
+                            .foregroundColor(.secondary)
+                        Text("Arraste a pasta dos episódios (.mp4) aqui")
+                            .font(.system(size: 13, weight: .medium))
+                        Text("ou use os botões Pasta / Vídeos no canto superior direito")
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)
-                            .lineLimit(1)
+                    }
+                    .padding(14)
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundColor(.green)
+                            Text("\(vm.batchTitle) — \(vm.selectedFiles.count) episódio(s)")
+                                .font(.system(size: 12, weight: .semibold))
+                            Spacer()
+                            Text("Arraste outra pasta para trocar")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.top, 8)
+
+                        ScrollView(.horizontal, showsIndicators: true) {
+                            LazyHStack(spacing: 8) {
+                                ForEach(vm.selectedFiles, id: \.self) { fileURL in
+                                    VStack(spacing: 3) {
+                                        if let img = vm.thumbnails[fileURL] {
+                                            Image(nsImage: img)
+                                                .resizable()
+                                                .aspectRatio(contentMode: .fill)
+                                                .frame(width: 48, height: 84)
+                                                .clipped()
+                                                .cornerRadius(5)
+                                                .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.secondary.opacity(0.25), lineWidth: 1))
+                                        } else {
+                                            ZStack {
+                                                RoundedRectangle(cornerRadius: 5)
+                                                    .fill(Color.secondary.opacity(0.14))
+                                                    .frame(width: 48, height: 84)
+                                                Image(systemName: "film")
+                                                    .foregroundColor(.secondary)
+                                            }
+                                        }
+                                        Text((fileURL.lastPathComponent as NSString).deletingPathExtension)
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .lineLimit(1)
+                                            .frame(width: 54)
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.bottom, 8)
+                        }
                     }
                 }
-                .padding(10)
             }
-            .frame(height: 82)
+            .frame(height: vm.selectedFiles.isEmpty ? 92 : 138)
             .onDrop(of: [.fileURL], isTargeted: $vm.isDropTargeted) { providers in
                 guard !vm.isRunning else { return false }
                 var urls: [URL] = []
@@ -535,10 +628,10 @@ struct ContentView: View {
                 return true
             }
 
-            // Script Row
+            // Script Row WITH Drag-and-Drop
             HStack(spacing: 8) {
-                Image(systemName: vm.scriptURL != nil ? "doc.text.fill" : "doc.text")
-                    .foregroundColor(vm.scriptURL != nil ? .green : .secondary)
+                Image(systemName: vm.scriptURL != nil ? "doc.text.fill" : "doc.badge.plus")
+                    .foregroundColor(vm.isScriptDropTargeted ? .accentColor : (vm.scriptURL != nil ? .green : .secondary))
                 if let sURL = vm.scriptURL {
                     Text("Roteiro: \(sURL.lastPathComponent) (\(vm.scriptEpisodeCount > 0 ? "\(vm.scriptEpisodeCount) episódios detectados" : "texto carregado"))")
                         .font(.system(size: 11.5, weight: .medium))
@@ -548,7 +641,7 @@ struct ContentView: View {
                         .controlSize(.small)
                         .disabled(vm.isRunning)
                 } else {
-                    Text("Roteiro oficial (.pdf / .txt): não anexado (opcional, recomendado)")
+                    Text("Arraste o Roteiro (.pdf / .txt) aqui ou clique em Anexar Roteiro")
                         .font(.system(size: 11.5))
                         .foregroundColor(.secondary)
                     Spacer()
@@ -558,9 +651,27 @@ struct ContentView: View {
                     .disabled(vm.isRunning)
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color(NSColor.controlBackgroundColor))
-            .cornerRadius(7)
+            .padding(.vertical, 8)
+            .background(vm.isScriptDropTargeted ? Color.accentColor.opacity(0.10) : Color(NSColor.controlBackgroundColor))
+            .cornerRadius(8)
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(
+                        vm.isScriptDropTargeted ? Color.accentColor : Color.secondary.opacity(0.25),
+                        style: StrokeStyle(lineWidth: vm.isScriptDropTargeted ? 2 : 1, dash: vm.scriptURL == nil ? [4] : [])
+                    )
+            )
+            .onDrop(of: [.fileURL], isTargeted: $vm.isScriptDropTargeted) { providers in
+                guard !vm.isRunning else { return false }
+                for p in providers {
+                    _ = p.loadObject(ofClass: URL.self) { url, _ in
+                        if let u = url, ["pdf", "txt"].contains(u.pathExtension.lowercased()) {
+                            DispatchQueue.main.async { vm.loadScript(url: u) }
+                        }
+                    }
+                }
+                return true
+            }
 
             // Options & Run Button
             HStack(spacing: 16) {
@@ -591,17 +702,25 @@ struct ContentView: View {
                     .foregroundColor(.secondary)
             }
 
-            // Summary badges + quick buttons when finished
+            // Interactive Summary Filter Badges + Quick Actions when finished
             if !vm.results.isEmpty && !vm.isRunning {
                 let crit = vm.results.filter { $0.hasCritical }.count
                 let att = vm.results.filter { $0.hasAttention }.count
-                let subs = vm.results.reduce(0) { $0 + $1.subtitleTypos.count + $1.aiSubtitleIssues.count }
+                let subs = vm.results.filter { $0.hasSubTypos }.count
 
                 HStack(spacing: 10) {
-                    SummaryBadge(title: "Críticos", value: "\(crit)", color: crit > 0 ? .red : .green)
-                    SummaryBadge(title: "Atenção", value: "\(att)", color: att > 0 ? .orange : .green)
-                    SummaryBadge(title: "Legendas", value: "\(subs)", color: subs > 0 ? .blue : .green)
-                    SummaryBadge(title: "Total", value: "\(vm.results.count)", color: .secondary)
+                    FilterBadge(title: "Críticos", value: "\(crit)", subtitle: "episódio(s)", color: crit > 0 ? .red : .green, isSelected: vm.activeFilter == .critical) {
+                        vm.activeFilter = (vm.activeFilter == .critical) ? .all : .critical
+                    }
+                    FilterBadge(title: "Atenção", value: "\(att)", subtitle: "episódio(s)", color: att > 0 ? .orange : .green, isSelected: vm.activeFilter == .attention) {
+                        vm.activeFilter = (vm.activeFilter == .attention) ? .all : .attention
+                    }
+                    FilterBadge(title: "Legendas", value: "\(subs)", subtitle: "episódio(s)", color: subs > 0 ? .blue : .green, isSelected: vm.activeFilter == .subtitles) {
+                        vm.activeFilter = (vm.activeFilter == .subtitles) ? .all : .subtitles
+                    }
+                    FilterBadge(title: "Total", value: "\(vm.results.count)", subtitle: "ver log", color: .secondary, isSelected: vm.activeFilter == .all) {
+                        vm.activeFilter = .all
+                    }
                 }
 
                 HStack(spacing: 8) {
@@ -623,32 +742,123 @@ struct ContentView: View {
                 }
             }
 
-            // Log console
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(Array(vm.logLines.enumerated()), id: \.offset) { idx, line in
-                            Text(line)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundColor(line.contains("CRÍTICO") ? .red : (line.contains("ATENÇÃO") ? .orange : .primary))
-                                .id(idx)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
-                }
-                .background(Color(NSColor.textBackgroundColor))
-                .cornerRadius(8)
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.25), lineWidth: 1))
-                .onChange(of: vm.logLines.count) { _ in
-                    if let last = vm.logLines.indices.last {
-                        proxy.scrollTo(last, anchor: .bottom)
-                    }
-                }
+            // Bottom Panel: Filtered Episode Cards OR Full Log Console
+            if !vm.results.isEmpty && !vm.isRunning && vm.activeFilter != .all {
+                filteredResultsList
+            } else {
+                logConsoleView
             }
 
             CodesLegendView()
         }
+    }
+
+    private var logConsoleView: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(vm.logLines.enumerated()), id: \.offset) { idx, line in
+                        Text(line)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(line.contains("CRÍTICO") ? .red : (line.contains("ATENÇÃO") ? .orange : .primary))
+                            .id(idx)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+            }
+            .background(Color(NSColor.textBackgroundColor))
+            .cornerRadius(8)
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.25), lineWidth: 1))
+            .onChange(of: vm.logLines.count) { _ in
+                if let last = vm.logLines.indices.last {
+                    proxy.scrollTo(last, anchor: .bottom)
+                }
+            }
+        }
+    }
+
+    private var filteredResultsList: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 8) {
+                if vm.filteredResults.isEmpty {
+                    Text("Nenhum episódio com alertas na categoria \"\(vm.activeFilter.rawValue)\".")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                        .padding(12)
+                } else {
+                    ForEach(vm.filteredResults) { ep in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(ep.fileName)
+                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                Text(String(format: "(%.1fs)", ep.duration))
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(.secondary)
+                                Spacer()
+                                Button("Abrir Vídeo") {
+                                    NSWorkspace.shared.open(URL(fileURLWithPath: ep.filePath))
+                                }
+                                .controlSize(.mini)
+                            }
+
+                            if vm.activeFilter == .critical {
+                                ForEach(ep.mediaPending) { mp in
+                                    Text("• [MP] \(mp.start) → \(mp.end) — \(mp.detail)")
+                                        .font(.system(size: 11)).foregroundColor(.red)
+                                }
+                                ForEach(ep.blackFrames) { blk in
+                                    Text("• [BLK] \(blk.start) → \(blk.end) — \(blk.detail)")
+                                        .font(.system(size: 11)).foregroundColor(.red)
+                                }
+                                ForEach(ep.flashFrames) { fl in
+                                    Text("• [FLSH] \(fl.tc) (frame \(fl.frame)) — \(fl.reason)")
+                                        .font(.system(size: 11)).foregroundColor(.red)
+                                }
+                                ForEach(ep.aiAudioIssues.filter { $0.severity.uppercased().contains("CRÍTICO") || $0.severity.uppercased().contains("CRITICO") }) { ai in
+                                    Text("• [AUD] \(ai.tc) — \(ai.detail)")
+                                        .font(.system(size: 11)).foregroundColor(.red)
+                                }
+                            } else if vm.activeFilter == .attention {
+                                ForEach(ep.silences) { s in
+                                    Text("• [SIL] \(s.start) → \(s.end) — \(s.detail)")
+                                        .font(.system(size: 11)).foregroundColor(.orange)
+                                }
+                                ForEach(ep.missingDialogue) { md in
+                                    Text("• [NODLG] \(md.start) → \(md.end) — \(md.detail)")
+                                        .font(.system(size: 11)).foregroundColor(.orange)
+                                }
+                                ForEach(ep.aiAudioIssues.filter { !$0.severity.uppercased().contains("CRÍTICO") && !$0.severity.uppercased().contains("CRITICO") }) { ai in
+                                    Text("• [AUD] \(ai.tc) — \(ai.detail)")
+                                        .font(.system(size: 11)).foregroundColor(.orange)
+                                }
+                                ForEach(ep.colorSuspects) { c in
+                                    Text("• [COR] \(c.start) → \(c.end) — Shot \(c.shot) (Y02=\(Int(c.y02)), C=\(Int(c.contrast)))")
+                                        .font(.system(size: 11)).foregroundColor(.orange)
+                                }
+                            } else if vm.activeFilter == .subtitles {
+                                ForEach(ep.aiSubtitleIssues) { s in
+                                    Text("• [LEG] \(s.tc) — \(s.detail)")
+                                        .font(.system(size: 11)).foregroundColor(.blue)
+                                }
+                                ForEach(ep.subtitleTypos) { st in
+                                    Text("• [LEG] \(st.tc) — \"\(st.text)\" (\(st.note))")
+                                        .font(.system(size: 11)).foregroundColor(.blue)
+                                }
+                            }
+                        }
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(NSColor.controlBackgroundColor))
+                        .cornerRadius(6)
+                    }
+                }
+            }
+            .padding(8)
+        }
+        .background(Color(NSColor.textBackgroundColor))
+        .cornerRadius(8)
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.25), lineWidth: 1))
     }
 
     // MARK: Tab 1 - Embedded PDF Viewer
@@ -726,6 +936,52 @@ struct ContentView: View {
     }
 }
 
+// MARK: - Clickable Filter Badge
+
+struct FilterBadge: View {
+    let title: String
+    let value: String
+    let subtitle: String
+    let color: Color
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    Text(title.uppercased())
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    if isSelected {
+                        Image(systemName: "line.3.horizontal.decrease.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundColor(color)
+                    }
+                }
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(value)
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundColor(color)
+                    Text(subtitle)
+                        .font(.system(size: 9.5))
+                        .foregroundColor(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(8)
+            .background(color.opacity(isSelected ? 0.18 : 0.08))
+            .cornerRadius(7)
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke(isSelected ? color : color.opacity(0.25), lineWidth: isSelected ? 2 : 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 // MARK: - Welcome / Onboarding Sheet
 
 struct IntroOnboardingView: View {
@@ -738,7 +994,7 @@ struct IntroOnboardingView: View {
             HStack(spacing: 12) {
                 AppLogoView()
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Bem-vindo ao Novela QC v1.1")
+                    Text("Bem-vindo ao Novela QC v1.2")
                         .font(.system(size: 18, weight: .bold))
                     Text("Seu segundo par de olhos frame-perfect para novelas verticais")
                         .font(.system(size: 12))
@@ -762,9 +1018,9 @@ struct IntroOnboardingView: View {
                     .padding(.top, 4)
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("1. Anexe o Roteiro oficial (.pdf ou .txt) — o app separa por episódio e cruza as legendas queimadas com o texto oficial.")
+                    Text("1. Arraste ou anexe o Roteiro oficial (.pdf ou .txt) — usado como guia de contexto e grafia de nomes (nunca ipsis literis).")
                     Text("2. Adicione sua Gemini API Key em \"Configurar IA\" — o app ouve o áudio completo de cada episódio e pega:")
-                    Text("   • Voz do diretor vazando no set (comandos, deixas, voz-guia e efeitos feitos com a boca tipo \"turururu\") — ignorando grunhidos/reações naturais dos atores.\n   • Qualquer legenda queimada que não bate com o que foi falado no áudio (inversões de sentido, nomes trocados, falas sem legenda).")
+                    Text("   • Voz do diretor vazando no set (comandos, deixas, voz-guia e efeitos feitos com a boca tipo \"turururu\") — ignorando grunhidos/reações naturais dos atores.\n   • Qualquer legenda queimada que não bate com o que foi realmente falado no áudio (inversões de sentido, nomes trocados, falas sem legenda).")
                         .foregroundColor(.secondary)
                 }
                 .font(.system(size: 11.5))
@@ -804,7 +1060,7 @@ struct AISettingsView: View {
                     .font(.system(size: 16, weight: .bold))
             }
 
-            Text("Com uma Gemini API Key, o Novela QC ouve o áudio de cada episódio e cruza com as legendas queimadas + roteiro para pegar vazamentos do diretor e legendas erradas.")
+            Text("Com uma Gemini API Key, o Novela QC ouve o áudio de cada episódio e cruza com as legendas queimadas + roteiro (como guia de contexto) para pegar vazamentos do diretor e legendas erradas.")
                 .font(.system(size: 11.5))
                 .foregroundColor(.secondary)
 
@@ -877,7 +1133,7 @@ struct AboutView: View {
             VStack(spacing: 3) {
                 Text("Novela QC")
                     .font(.system(size: 20, weight: .bold))
-                Text("Versão 1.1 • Universal (Apple Silicon & Intel)")
+                Text("Versão 1.2 • Universal (Apple Silicon & Intel)")
                     .font(.system(size: 11.5, design: .monospaced))
                     .foregroundColor(.secondary)
             }
@@ -905,27 +1161,6 @@ struct AboutView: View {
         }
         .padding(22)
         .frame(width: 410)
-    }
-}
-
-struct SummaryBadge: View {
-    let title: String
-    let value: String
-    let color: Color
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title.uppercased())
-                .font(.system(size: 9, weight: .bold))
-                .foregroundColor(.secondary)
-            Text(value)
-                .font(.system(size: 16, weight: .bold))
-                .foregroundColor(color)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(8)
-        .background(color.opacity(0.10))
-        .cornerRadius(7)
     }
 }
 
