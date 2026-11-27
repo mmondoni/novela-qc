@@ -1,6 +1,54 @@
 import Foundation
 import PDFKit
 
+// MARK: - Thread-safe Cancellation Controller
+
+final class CancelController: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _isCancelled = false
+    private var activeTasks: [URLSessionTask] = []
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isCancelled
+    }
+
+    func reset() {
+        lock.lock()
+        _isCancelled = false
+        activeTasks.removeAll()
+        lock.unlock()
+    }
+
+    func registerTask(_ task: URLSessionTask) {
+        lock.lock()
+        let already = _isCancelled
+        if !already {
+            activeTasks.append(task)
+        }
+        lock.unlock()
+        if already {
+            task.cancel()
+        }
+    }
+
+    func unregisterTask(_ task: URLSessionTask) {
+        lock.lock()
+        activeTasks.removeAll { $0 === task }
+        lock.unlock()
+    }
+
+    func cancelAll() {
+        lock.lock()
+        _isCancelled = true
+        let tasks = activeTasks
+        activeTasks.removeAll()
+        lock.unlock()
+        for t in tasks { t.cancel() }
+    }
+}
+
 // MARK: - AI Audit Data Models
 
 struct AIAudioIssue: Codable, Identifiable {
@@ -116,6 +164,35 @@ final class OfflineScriptChecker {
 // MARK: - Gemini REST API Auditor (Audio + Subtitles + Script)
 
 final class GeminiAIAuditor {
+    static func fetchAvailableModels(apiKey: String) -> [String] {
+        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models?key=\(trimmed)") else {
+            return []
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        let sem = DispatchSemaphore(value: 0)
+        var out: [String] = []
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            defer { sem.signal() }
+            guard let data,
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let models = root["models"] as? [[String: Any]] else { return }
+            for m in models {
+                guard let name = m["name"] as? String,
+                      let methods = m["supportedGenerationMethods"] as? [String],
+                      methods.contains("generateContent") else { continue }
+                let short = name.replacingOccurrences(of: "models/", with: "")
+                if short.hasPrefix("gemini-") && !short.contains("embedding") && !short.contains("image") && !short.contains("tts") {
+                    out.append(short)
+                }
+            }
+        }.resume()
+        sem.wait()
+        return out
+    }
+
     static func auditEpisode(
         epFileName: String,
         audioURL: URL?,
@@ -123,8 +200,12 @@ final class GeminiAIAuditor {
         episodeScript: String?,
         apiKey: String,
         model: String,
-        directorName: String
+        directorName: String,
+        cancelController: CancelController? = nil
     ) -> AIAuditOutput {
+        if cancelController?.isCancelled == true {
+            return AIAuditOutput(audioIssues: [], subtitleIssues: [], note: "Cancelado")
+        }
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty else {
             // Fallback to offline script comparison if script is available
@@ -227,8 +308,14 @@ final class GeminiAIAuditor {
             statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
             sem.signal()
         }
+        cancelController?.registerTask(task)
         task.resume()
         sem.wait()
+        cancelController?.unregisterTask(task)
+
+        if cancelController?.isCancelled == true {
+            return AIAuditOutput(audioIssues: [], subtitleIssues: [], note: "Cancelado")
+        }
 
         if let err = respErr {
             return AIAuditOutput(audioIssues: [], subtitleIssues: [], note: "Erro IA: \(err.localizedDescription)")

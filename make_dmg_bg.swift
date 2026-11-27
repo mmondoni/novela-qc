@@ -44,7 +44,7 @@ func drawCenteredText(_ text: String, size: CGFloat, bold: Bool, color: CGColor,
 }
 
 // Top title
-drawCenteredText("Novela QC  v1.2", size: 22, bold: true, color: CGColor(red: 1, green: 1, blue: 1, alpha: 0.96), y: 342)
+drawCenteredText("Novela QC  v1.2.1", size: 22, bold: true, color: CGColor(red: 1, green: 1, blue: 1, alpha: 0.96), y: 342)
 drawCenteredText("Arraste o aplicativo para a pasta Aplicativos", size: 13, bold: false, color: CGColor(red: 0.78, green: 0.84, blue: 0.92, alpha: 0.88), y: 318)
 
 // Subtle drop-target rings for left (App at x=165, y=205) and right (Applications at x=435, y=205)

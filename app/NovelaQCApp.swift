@@ -49,9 +49,23 @@ final class QCViewModel: ObservableObject {
     @Published var geminiApiKey: String = UserDefaults.standard.string(forKey: "NovelaQC.geminiApiKey") ?? "" {
         didSet { UserDefaults.standard.set(geminiApiKey, forKey: "NovelaQC.geminiApiKey") }
     }
-    @Published var geminiModel: String = UserDefaults.standard.string(forKey: "NovelaQC.geminiModel") ?? "gemini-2.5-flash" {
+    @Published var geminiModel: String = {
+        let saved = UserDefaults.standard.string(forKey: "NovelaQC.geminiModel") ?? ""
+        if saved.isEmpty || saved.hasPrefix("gemini-2.5") || saved.hasPrefix("gemini-2.0") || saved.hasPrefix("gemini-1.5") {
+            UserDefaults.standard.set("gemini-flash-latest", forKey: "NovelaQC.geminiModel")
+            return "gemini-flash-latest"
+        }
+        return saved
+    }() {
         didSet { UserDefaults.standard.set(geminiModel, forKey: "NovelaQC.geminiModel") }
     }
+    @Published var availableModels: [String] = [
+        "gemini-flash-latest",
+        "gemini-pro-latest",
+        "gemini-3.8-flash",
+        "gemini-4-neon"
+    ]
+    @Published var loadingModels: Bool = false
     @Published var directorName: String = UserDefaults.standard.string(forKey: "NovelaQC.directorName") ?? "Fábio" {
         didSet { UserDefaults.standard.set(directorName, forKey: "NovelaQC.directorName") }
     }
@@ -79,7 +93,31 @@ final class QCViewModel: ObservableObject {
     @Published var showAbout: Bool = false
 
     private var scriptMap: [Int: String] = [:]
-    private var cancelRequested = false
+    private let cancelController = CancelController()
+    private var activeQueue: OperationQueue? = nil
+
+    func refreshModelsFromAPI() {
+        guard hasApiKey, !loadingModels else { return }
+        loadingModels = true
+        let key = geminiApiKey
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let fetched = GeminiAIAuditor.fetchAvailableModels(apiKey: key)
+            await MainActor.run {
+                guard let self else { return }
+                self.loadingModels = false
+                if !fetched.isEmpty {
+                    var merged = ["gemini-flash-latest", "gemini-pro-latest"]
+                    for m in fetched where !merged.contains(m) {
+                        merged.append(m)
+                    }
+                    self.availableModels = merged
+                    if !merged.contains(self.geminiModel), let first = merged.first {
+                        self.geminiModel = first
+                    }
+                }
+            }
+        }
+    }
 
     var hasApiKey: Bool {
         !geminiApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -217,14 +255,16 @@ final class QCViewModel: ObservableObject {
     }
 
     func cancel() {
-        cancelRequested = true
-        statusText = "Cancelando após o episódio atual..."
+        cancelController.cancelAll()
+        activeQueue?.cancelAllOperations()
+        statusText = "Cancelando tudo..."
+        logLines.append("⏹ Cancelamento solicitado — interrompendo lote inteiro...")
     }
 
     func startQC() {
         guard !selectedFiles.isEmpty, !isRunning else { return }
         isRunning = true
-        cancelRequested = false
+        cancelController.reset()
         results = []
         activeFilter = .all
         logLines = []
@@ -252,30 +292,33 @@ final class QCViewModel: ObservableObject {
         try? FileManager.default.createDirectory(at: outRoot, withIntermediateDirectories: true)
         outputFolder = outRoot
 
-        let modeDesc = hasApiKey ? "Modo Completo (Vídeo + IA Áudio/Legenda)" : (scriptURL != nil ? "Modo Offline + Roteiro" : "Modo Offline (Vídeo + Ortografia básica)")
+        let modeDesc = hasApiKey ? "Modo Completo (Vídeo + IA \(geminiModel))" : (scriptURL != nil ? "Modo Offline + Roteiro" : "Modo Offline (Vídeo + Ortografia básica)")
         statusText = "Iniciando \(modeDesc) em \(files.count) vídeo(s)..."
         logLines.append("▶ \(modeDesc)")
+
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount / 2))
+        activeQueue = queue
+        let controller = cancelController
 
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             let total = files.count
             var collected: [EpisodeQCResult] = []
             let lock = NSLock()
-            let queue = OperationQueue()
-            queue.maxConcurrentOperationCount = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount / 2))
-
             var doneCount = 0
 
             for fileURL in files {
-                queue.addOperation {
-                    let isCancelled = DispatchQueue.main.sync { self.cancelRequested }
-                    if isCancelled { return }
+                let op = BlockOperation()
+                op.addExecutionBlock { [weak op] in
+                    if controller.isCancelled || op?.isCancelled == true { return }
 
                     let epName = (fileURL.lastPathComponent as NSString).deletingPathExtension
                     let epDir = outRoot.appendingPathComponent(epName)
 
                     do {
-                        let res = try QCEngine.analyzeEpisode(url: fileURL, outputDir: epDir, options: opts)
+                        let res = try QCEngine.analyzeEpisode(url: fileURL, outputDir: epDir, options: opts, cancelController: controller)
+                        if controller.isCancelled { return }
                         lock.lock()
                         collected.append(res)
                         doneCount += 1
@@ -295,25 +338,41 @@ final class QCViewModel: ObservableObject {
                         let notePart = res.aiNote.map { " [\($0)]" } ?? ""
                         let msg = String(format: "[%02d/%02d] %@ (%.1fs) — %@%@", curDone, total, res.fileName, res.elapsed, flagStr, notePart)
                         Task { @MainActor in
+                            guard !controller.isCancelled else { return }
                             self.progress = Double(curDone) / Double(total)
                             self.statusText = "Analisando (\(curDone)/\(total)): \(res.fileName)"
                             self.logLines.append(msg)
                         }
+                    } catch is CancellationError {
+                        return
                     } catch {
+                        if controller.isCancelled { return }
                         lock.lock()
                         doneCount += 1
                         let curDone = doneCount
                         lock.unlock()
                         let msg = "[\(curDone)/\(total)] ERRO \(fileURL.lastPathComponent): \(error.localizedDescription)"
                         Task { @MainActor in
+                            guard !controller.isCancelled else { return }
                             self.progress = Double(curDone) / Double(total)
                             self.logLines.append(msg)
                         }
                     }
                 }
+                queue.addOperation(op)
             }
 
             queue.waitUntilAllOperationsAreFinished()
+
+            if controller.isCancelled {
+                Task { @MainActor in
+                    self.activeQueue = nil
+                    self.isRunning = false
+                    self.statusText = "Cancelado pelo usuário (\(collected.count)/\(total) concluídos antes da parada)."
+                    self.logLines.append("⏹ Lote cancelado.")
+                }
+                return
+            }
 
             let finalResults = collected.sorted { $0.fileName.localizedStandardCompare($1.fileName) == .orderedAscending }
             let waText = ReportGenerator.generateWhatsAppText(results: finalResults, batchName: title)
@@ -324,15 +383,14 @@ final class QCViewModel: ObservableObject {
             let pdfOK = ReportGenerator.generatePDF(results: finalResults, batchName: title, to: pdfFile)
 
             Task { @MainActor in
+                self.activeQueue = nil
                 self.results = finalResults
                 self.whatsappText = waText
                 self.txtURL = txtFile
                 self.pdfURL = pdfOK ? pdfFile : nil
                 self.isRunning = false
                 self.progress = 1.0
-                self.statusText = self.cancelRequested
-                    ? "Cancelado (\(finalResults.count)/\(total) processados)"
-                    : "Concluído! Clique nos cards acima para filtrar por tipo de erro."
+                self.statusText = "Concluído! Clique nos cards acima para filtrar por tipo de erro."
             }
         }
     }
@@ -429,7 +487,7 @@ struct ContentView: View {
                     HStack(spacing: 6) {
                         Text("Novela QC")
                             .font(.system(size: 20, weight: .bold))
-                        Text("v1.2")
+                        Text("v1.2.1")
                             .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
@@ -994,7 +1052,7 @@ struct IntroOnboardingView: View {
             HStack(spacing: 12) {
                 AppLogoView()
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Bem-vindo ao Novela QC v1.2")
+                    Text("Bem-vindo ao Novela QC v1.2.1")
                         .font(.system(size: 18, weight: .bold))
                     Text("Seu segundo par de olhos frame-perfect para novelas verticais")
                         .font(.system(size: 12))
@@ -1093,11 +1151,20 @@ struct AISettingsView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Modelo Gemini")
-                        .font(.system(size: 12, weight: .semibold))
+                    HStack {
+                        Text("Modelo Gemini")
+                            .font(.system(size: 12, weight: .semibold))
+                        Spacer()
+                        Button(vm.loadingModels ? "Buscando..." : "Listar da minha chave") {
+                            vm.refreshModelsFromAPI()
+                        }
+                        .controlSize(.mini)
+                        .disabled(!vm.hasApiKey || vm.loadingModels)
+                    }
                     Picker("", selection: $vm.geminiModel) {
-                        Text("gemini-2.5-flash (Recomendado)").tag("gemini-2.5-flash")
-                        Text("gemini-2.5-pro (Mais profundo)").tag("gemini-2.5-pro")
+                        ForEach(vm.availableModels, id: \.self) { m in
+                            Text(m == "gemini-flash-latest" ? "\(m) (Recomendado)" : m).tag(m)
+                        }
                     }
                     .labelsHidden()
                 }
@@ -1133,7 +1200,7 @@ struct AboutView: View {
             VStack(spacing: 3) {
                 Text("Novela QC")
                     .font(.system(size: 20, weight: .bold))
-                Text("Versão 1.2 • Universal (Apple Silicon & Intel)")
+                Text("Versão 1.2.1 • Universal (Apple Silicon & Intel)")
                     .font(.system(size: 11.5, design: .monospaced))
                     .foregroundColor(.secondary)
             }

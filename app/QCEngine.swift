@@ -105,7 +105,7 @@ struct QCOptions {
     var exportContactSheets: Bool = true
     var directorName: String = "Fábio"
     var geminiApiKey: String = ""
-    var geminiModel: String = "gemini-2.5-flash"
+    var geminiModel: String = "gemini-flash-latest"
     var scriptByEpisode: [Int: String] = [:]
 }
 
@@ -274,7 +274,8 @@ private func scanSubtitleTypos(_ subs: [SubtitleEntry], fps: Double) -> [Subtitl
 // MARK: - Core QC Engine
 
 final class QCEngine {
-    static func analyzeEpisode(url: URL, outputDir: URL, options: QCOptions) throws -> EpisodeQCResult {
+    static func analyzeEpisode(url: URL, outputDir: URL, options: QCOptions, cancelController: CancelController? = nil) throws -> EpisodeQCResult {
+        if cancelController?.isCancelled == true { throw CancellationError() }
         let t0 = Date()
         try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
         let asset = AVURLAsset(url: url)
@@ -290,13 +291,16 @@ final class QCEngine {
         let duration = CMTimeGetSeconds(asset.duration)
 
         // 1. Frame-by-frame video analysis
-        let frames = try analyzeVideoFrames(asset: asset, track: vTrack, origW: origW, origH: origH)
+        let frames = try analyzeVideoFrames(asset: asset, track: vTrack, origW: origW, origH: origH, cancelController: cancelController)
+        if cancelController?.isCancelled == true { throw CancellationError() }
 
         // 2. Sequential OCR for subtitles + Media Pending text confirmation
-        let (subs, mpOcrTimes) = try runSequentialOCR(asset: asset, track: vTrack, origW: origW, origH: origH, interval: 0.65)
+        let (subs, mpOcrTimes) = try runSequentialOCR(asset: asset, track: vTrack, origW: origW, origH: origH, interval: 0.65, cancelController: cancelController)
+        if cancelController?.isCancelled == true { throw CancellationError() }
 
         // 3. Audio analysis
-        let audioWindows = try analyzeAudio(asset: asset)
+        let audioWindows = try analyzeAudio(asset: asset, cancelController: cancelController)
+        if cancelController?.isCancelled == true { throw CancellationError() }
 
         // 4. Media Pending / Media Offline detection (pixel + smoothness/OCR to avoid wall false positives)
         var mpIntervals: [TimeIntervalIssue] = []
@@ -591,8 +595,10 @@ final class QCEngine {
             episodeScript: epScript,
             apiKey: options.geminiApiKey,
             model: options.geminiModel,
-            directorName: options.directorName
+            directorName: options.directorName,
+            cancelController: cancelController
         )
+        if cancelController?.isCancelled == true { throw CancellationError() }
 
         // If user didn't want to keep audio.m4a on disk, clean it up after AI audit
         if !options.exportAudio, let p = audioOutPath {
@@ -633,7 +639,7 @@ final class QCEngine {
 
     // MARK: - Internal Passes
 
-    private static func analyzeVideoFrames(asset: AVAsset, track: AVAssetTrack, origW: Int, origH: Int) throws -> [FrameStats] {
+    private static func analyzeVideoFrames(asset: AVAsset, track: AVAssetTrack, origW: Int, origH: Int, cancelController: CancelController? = nil) throws -> [FrameStats] {
         let scale = 180.0 / Double(max(1, min(origW, origH)))
         let dstW = max(16, (Int((Double(origW) * scale).rounded()) / 2) * 2)
         let dstH = max(16, (Int((Double(origH) * scale).rounded()) / 2) * 2)
@@ -655,6 +661,10 @@ final class QCEngine {
         var hist = [Int](repeating: 0, count: 256)
 
         while let sb = output.copyNextSampleBuffer() {
+            if frameIdx % 30 == 0 && cancelController?.isCancelled == true {
+                reader.cancelReading()
+                throw CancellationError()
+            }
             let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb))
             guard let pb = CMSampleBufferGetImageBuffer(sb) else { continue }
             CVPixelBufferLockBaseAddress(pb, .readOnly)
@@ -743,7 +753,7 @@ final class QCEngine {
         return stats
     }
 
-    private static func runSequentialOCR(asset: AVAsset, track: AVAssetTrack, origW: Int, origH: Int, interval: Double) throws -> ([SubtitleEntry], [Double]) {
+    private static func runSequentialOCR(asset: AVAsset, track: AVAssetTrack, origW: Int, origH: Int, interval: Double, cancelController: CancelController? = nil) throws -> ([SubtitleEntry], [Double]) {
         let ocrScale = 540.0 / Double(max(1, min(origW, origH)))
         let ocrW = max(16, (Int((Double(origW) * ocrScale).rounded()) / 2) * 2)
         let ocrH = max(16, (Int((Double(origH) * ocrScale).rounded()) / 2) * 2)
@@ -765,6 +775,10 @@ final class QCEngine {
         var nextPts: Double = 0.0
 
         while let sb = output.copyNextSampleBuffer() {
+            if cancelController?.isCancelled == true {
+                reader.cancelReading()
+                throw CancellationError()
+            }
             let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb))
             if pts < nextPts { continue }
             nextPts = pts + interval
@@ -818,7 +832,7 @@ final class QCEngine {
         return (merged, mpTimes)
     }
 
-    private static func analyzeAudio(asset: AVAsset) throws -> [AudioWindow] {
+    private static func analyzeAudio(asset: AVAsset, cancelController: CancelController? = nil) throws -> [AudioWindow] {
         guard let track = asset.tracks(withMediaType: .audio).first else { return [] }
         let reader = try AVAssetReader(asset: asset)
         let targetSR = 16000.0
@@ -844,6 +858,10 @@ final class QCEngine {
         var count = 0, wIdx = 0
 
         while let sb = output.copyNextSampleBuffer() {
+            if cancelController?.isCancelled == true {
+                reader.cancelReading()
+                throw CancellationError()
+            }
             guard let bb = CMSampleBufferGetDataBuffer(sb) else { continue }
             var length = 0
             var ptr: UnsafeMutablePointer<Int8>?

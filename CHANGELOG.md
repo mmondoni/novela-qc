@@ -4,6 +4,15 @@ Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
 O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), e este projeto segue [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [1.2.1] - 2026-11-26
+
+### Adicionado
+- Botão **"Listar da minha chave"** nas Configurações de IA para consultar dinamicamente os modelos Gemini habilitados na API Key do usuário.
+
+### Corrigido
+- **Botão Cancelar:** agora interrompe imediatamente todo o lote em execução (fila de episódios, leituras de vídeo/OCR/áudio e requisições HTTP da API Gemini), sem continuar para o próximo episódio.
+- **Compatibilidade com a API do Gemini:** atualizado o modelo padrão para `gemini-flash-latest` (com migração automática de chaves salvas com `gemini-2.5-*`), corrigindo o erro `gemini-2.5 is not available to new users`.
+
 ## [1.2.0] - 2026-11-26
 
 ### Adicionado
