@@ -1,0 +1,26 @@
+# macOS
+.DS_Store
+
+# Build artifacts & releases (publicados em GitHub Releases)
+NovelaQC.app/
+*.dmg
+build_tmp/
+dmg_staging/
+
+# Compiled CLI binaries
+/dump_subs
+/extract_audio
+/qc_video
+/txt_to_pdf
+/verify_critical
+
+# Local test/work outputs
+out/
+v2_subs/
+*.mp4
+*.mov
+*.pdf
+*.wav
+*.m4a
+__pycache__/
+*.pyc
