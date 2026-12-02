@@ -4,6 +4,14 @@ Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
 O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), e este projeto segue [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [1.3.0] - 2026-12-02
+
+### Adicionado
+- **Versão Windows Portátil (`NovelaQC-v1.3.0-Windows-Portable.zip`):** aplicativo desktop completo em PySide6 (Qt6) com 100% de paridade com o macOS v1.2.1, incluindo `NovelaQC.exe`, `ffmpeg.exe`, `ffprobe.exe` e modelos offline do RapidOCR ONNX embutidos (sem necessidade de instalar dependências no Windows).
+- **Motor técnico multiplataforma (`windows/qc_engine.py`):** análise frame a frame de Media Pending/Offline, Black no export, Flash Frames (filtrando fades brancos de flashback), planos sem cor/Log, silêncios, falta de diálogo, OCR de legendas em português e geração de contact sheets (`shots_color.jpg` e `suspects.jpg`).
+- **Auditoria IA + Relatórios no Windows (`windows/ai_auditor.py`, `windows/report_generator.py`):** integração com Gemini (`gemini-flash-latest`), parser de roteiro PDF/TXT, relatório PDF A4 com evidências visuais e texto pronto para WhatsApp.
+- **CI automático no GitHub Actions (`.github/workflows/build-windows.yml`):** compila automaticamente o pacote portátil Windows em `windows-latest` a cada atualização em `windows/` ou nova tag.
+
 ## [1.2.1] - 2026-11-26
 
 ### Adicionado
