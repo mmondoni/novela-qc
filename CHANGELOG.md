@@ -4,6 +4,14 @@ Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
 O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), e este projeto segue [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [1.3.1] - 2026-12-02
+
+### Adicionado
+- **Executável Portátil 100% Standalone (`NovelaQC-v1.3.1-Windows-Portable.exe`):** arquivo único (sem pasta `_internal` ao lado), com `ffmpeg.exe`, `ffprobe.exe` e modelos RapidOCR embutidos + splash screen nativa ao abrir.
+- **Instalador Windows (`NovelaQC-v1.3.1-Windows-Setup.exe`):** instalador oficial via Inno Setup em português com atalho no Menu Iniciar, opção de ícone na Área de Trabalho e desinstalador limpo.
+- **Splash Screen / Tela de Boas-Vindas no Windows (igual ao macOS):** explica o modo offline, o passo a passo da Gemini API Key com link direto para o Google AI Studio, opção *"Não mostrar ao abrir"* e crédito em destaque para **Marcos Mondoni**.
+- **Progresso ao vivo por episódio + indicador giratório (spinner):** barra de progresso contínua (`0–100%`) e status em tempo real por etapa (*Analisando vídeo frame a frame*, *OCR de legendas*, *Áudio/silêncios*, *Contact sheets*, *Gemini AI*) para eliminar qualquer sensação de travamento.
+
 ## [1.3.0] - 2026-12-02
 
 ### Adicionado

@@ -1,4 +1,4 @@
-name: Build Windows Portable (.zip)
+name: Build Windows (Standalone + Setup)
 
 on:
   workflow_dispatch:
@@ -37,7 +37,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Generate Windows app icon
+      - name: Generate Windows icon and splash image
         run: python make_ico.py
 
       - name: Download static FFmpeg + FFprobe for Windows
@@ -53,8 +53,36 @@ jobs:
           Remove-Item -Recurse -Force ffmpeg_tmp, $zipPath
           Get-ChildItem bin
 
-      - name: Build NovelaQC.exe with PyInstaller
+      - name: Determine release version
+        id: ver
         run: |
+          $v = "1.3.1"
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $v = $env:GITHUB_REF_NAME.TrimStart("v")
+          }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Building version v$v"
+
+      - name: Build 1) Standalone Single-File Portable EXE (--onefile)
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          pyinstaller `
+            --onefile `
+            --windowed `
+            --noconfirm `
+            --clean `
+            --name "NovelaQC-v$v-Windows-Portable" `
+            --icon novelaqc.ico `
+            --splash splash.png `
+            --collect-data rapidocr_onnxruntime `
+            --add-data "novelaqc.ico;." `
+            --add-binary "bin\ffmpeg.exe;bin" `
+            --add-binary "bin\ffprobe.exe;bin" `
+            app.py
+
+      - name: Build 2) Installed Bundle (--onedir) + Inno Setup Installer
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
           pyinstaller `
             --onedir `
             --windowed `
@@ -68,32 +96,37 @@ jobs:
             --add-binary "bin\ffprobe.exe;bin" `
             app.py
 
-      - name: Verify bundle & create Portable ZIP
-        id: pkg
-        run: |
-          if (-not (Test-Path "dist\NovelaQC\NovelaQC.exe")) {
-            throw "NovelaQC.exe not found!"
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
           }
-          $ver = "v1.3.0"
-          if ($env:GITHUB_REF_TYPE -eq "tag") {
-            $ver = $env:GITHUB_REF_NAME
-          }
-          $zipName = "NovelaQC-$ver-Windows-Portable.zip"
-          Compress-Archive -Path "dist\NovelaQC" -DestinationPath "dist\$zipName" -Force
-          $sizeMB = [math]::Round((Get-Item "dist\$zipName").Length / 1MB, 1)
-          Write-Host "Built dist\$zipName ($sizeMB MB)"
-          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          & $iscc "/DAppVersion=$v" installer.iss
 
-      - name: Upload Windows Portable ZIP artifact
+      - name: Verify both Windows artifacts
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $portable = "dist\NovelaQC-v$v-Windows-Portable.exe"
+          $setup = "dist\NovelaQC-v$v-Windows-Setup.exe"
+          if (-not (Test-Path $portable)) { throw "Portable EXE not found: $portable" }
+          if (-not (Test-Path $setup)) { throw "Setup EXE not found: $setup" }
+          Get-Item $portable, $setup | Format-Table Name, @{N="SizeMB";E={[math]::Round($_.Length/1MB,1)}}
+
+      - name: Upload Windows artifacts (Portable + Setup)
         uses: actions/upload-artifact@v4
         with:
-          name: NovelaQC-Windows-Portable
-          path: windows/dist/${{ steps.pkg.outputs.zip_name }}
+          name: NovelaQC-Windows-v${{ steps.ver.outputs.version }}
+          path: |
+            windows/dist/NovelaQC-v${{ steps.ver.outputs.version }}-Windows-Portable.exe
+            windows/dist/NovelaQC-v${{ steps.ver.outputs.version }}-Windows-Setup.exe
           retention-days: 30
 
-      - name: Attach ZIP to GitHub Release (on tag)
+      - name: Attach both EXEs to GitHub Release (on tag)
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload ${{ github.ref_name }} "dist\${{ steps.pkg.outputs.zip_name }}" --clobber
+          $v = "${{ steps.ver.outputs.version }}"
+          gh release upload "${{ github.ref_name }}" `
+            "dist\NovelaQC-v$v-Windows-Portable.exe" `
+            "dist\NovelaQC-v$v-Windows-Setup.exe" `
+            --clobber

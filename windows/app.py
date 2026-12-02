@@ -3,15 +3,14 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import subprocess
 import sys
-import tempfile
+import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional
 
-from PySide6.QtCore import QObject, QSettings, Qt, QThread, Signal
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QPixmap
+from PySide6.QtCore import QRectF, QSettings, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -30,19 +29,17 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
-    QSplitter,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
-from PySide6.QtCore import QUrl
 
 from ai_auditor import GeminiAIAuditor, ScriptParser
 from models import CancelController, EpisodeQCResult, QCOptions
-from qc_engine import QCEngine, extract_thumbnail
+from qc_engine import QCEngine
 from report_generator import ReportGenerator
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".mkv"}
 SCRIPT_EXTS = {".pdf", ".txt"}
 
@@ -60,6 +57,22 @@ def _open_path(path: str) -> None:
         QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
 
+def _find_asset(filename: str) -> Optional[str]:
+    meipass = getattr(sys, "_MEIPASS", None)
+    base = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
+    candidates = []
+    if meipass:
+        candidates.append(os.path.join(meipass, filename))
+    candidates.extend([
+        os.path.join(base, filename),
+        os.path.join(base, "_internal", filename),
+    ])
+    for c in candidates:
+        if os.path.isfile(c):
+            return c
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Dark Stylesheet (Modern Broadcast QC aesthetic matching macOS NovelaQC)
 # ---------------------------------------------------------------------------
@@ -75,14 +88,14 @@ QFrame#Toolbar {
     background-color: #1B1D26;
     border-bottom: 1px solid #2A2D3B;
 }
+QFrame#FooterBar {
+    background-color: #181A22;
+    border-top: 1px solid #252836;
+}
 QFrame#DropZone {
     background-color: #1A1C25;
     border: 2px dashed #3A3F54;
     border-radius: 12px;
-}
-QFrame#DropZone[active="true"] {
-    border: 2px dashed #7C5CFF;
-    background-color: #211F33;
 }
 QFrame#EpisodeCard {
     background-color: #1C1E28;
@@ -135,6 +148,17 @@ QPushButton#DangerBtn {
 QPushButton#DangerBtn:hover {
     background-color: #D32F2F;
 }
+QPushButton#LinkBtn {
+    background-color: transparent;
+    color: #7CAEFF;
+    border: none;
+    padding: 2px 4px;
+    text-align: left;
+}
+QPushButton#LinkBtn:hover {
+    color: #A8CCFF;
+    text-decoration: underline;
+}
 QLineEdit, QComboBox, QPlainTextEdit {
     background-color: #101117;
     color: #ECEEF4;
@@ -146,8 +170,10 @@ QProgressBar {
     background-color: #1E202B;
     border: 1px solid #2E3244;
     border-radius: 6px;
-    height: 10px;
+    height: 12px;
     text-align: center;
+    font-size: 10.5px;
+    color: #FFFFFF;
 }
 QProgressBar::chunk {
     background-color: #6D4AFF;
@@ -179,14 +205,60 @@ QScrollArea {
 
 
 # ---------------------------------------------------------------------------
-# Background QC Worker Thread
+# Animated Spinning Indicator Widget (Rodinha girando)
+# ---------------------------------------------------------------------------
+
+class SpinnerWidget(QWidget):
+    def __init__(self, size: int = 20, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._size = size
+        self._angle = 0
+        self.setFixedSize(size, size)
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)  # ~30 FPS smooth rotation
+        self._timer.timeout.connect(self._tick)
+        self.setVisible(False)
+
+    def start(self) -> None:
+        self.setVisible(True)
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def stop(self) -> None:
+        self._timer.stop()
+        self.setVisible(False)
+
+    def _tick(self) -> None:
+        self._angle = (self._angle + 12) % 360
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        margin = 3
+        rect = QRectF(margin, margin, self._size - 2 * margin, self._size - 2 * margin)
+
+        # Subtle background track
+        bg_pen = QPen(QColor("#2F3347"), 2.6)
+        painter.setPen(bg_pen)
+        painter.drawEllipse(rect)
+
+        # Active spinning arc
+        fg_pen = QPen(QColor("#7C5CFF"), 2.8)
+        fg_pen.setCapStyle(Qt.RoundCap)
+        painter.setPen(fg_pen)
+        painter.drawArc(rect, -self._angle * 16, -110 * 16)
+
+
+# ---------------------------------------------------------------------------
+# Background QC Worker Thread with Live Stage-by-Stage Progress
 # ---------------------------------------------------------------------------
 
 class QCWorker(QThread):
-    progress_changed = Signal(int, int, str)
+    progress_changed = Signal(int, str, str)  # permille (0..1000), headline, active_detail
     episode_done = Signal(object)
     log_message = Signal(str)
-    finished_batch = Signal(list, str, str, str, str)  # results, out_dir, pdf_path, txt_path, wa_text
+    finished_batch = Signal(list, str, str, str, str)
 
     def __init__(
         self,
@@ -211,22 +283,52 @@ class QCWorker(QThread):
         results: List[EpisodeQCResult] = []
         done = 0
 
+        # Track per-episode live fraction (0..1) and active stage text
+        prog_lock = threading.Lock()
+        ep_frac: Dict[str, float] = {os.path.basename(p): 0.0 for p in self.files}
+        ep_stage: Dict[str, str] = {}
+
+        def _emit_overall() -> None:
+            with prog_lock:
+                overall = sum(ep_frac.values()) / max(1, total)
+                permille = int(round(overall * 1000))
+                active_items = [f"{fn}: {st}" for fn, st in list(ep_stage.items())[:2]]
+                headline = f"Revisando lote ({done}/{total} concluídos — {int(overall * 100)}%)"
+                detail = "  |  ".join(active_items) if active_items else "Preparando..."
+            self.progress_changed.emit(permille, headline, detail)
+
         self.log_message.emit(f"▶ Iniciando QC de {total} episódio(s) — saída: {out_root}")
         if self.options.gemini_api_key.strip():
             self.log_message.emit(
                 f"🤖 Auditoria IA ativa ({self.options.gemini_model}) | Diretor: {self.options.director_name}"
             )
         else:
-            self.log_message.emit("ℹ️ Modo técnico local (sem Gemini API Key configurada).")
+            self.log_message.emit("ℹ️ Modo técnico offline (sem Gemini API Key configurada).")
+        _emit_overall()
 
         max_workers = min(4, max(1, os.cpu_count() or 2))
 
         def _process_one(path: str) -> Optional[EpisodeQCResult]:
             if self.cancel_controller.is_cancelled:
                 return None
-            ep_stem = os.path.splitext(os.path.basename(path))[0]
+            fname = os.path.basename(path)
+            ep_stem = os.path.splitext(fname)[0]
             ep_dir = os.path.join(out_root, ep_stem)
-            return QCEngine.analyze_episode(path, ep_dir, self.options, self.cancel_controller)
+
+            def _cb(stage: str, frac: float) -> None:
+                with prog_lock:
+                    ep_frac[fname] = frac
+                    ep_stage[fname] = stage
+                _emit_overall()
+
+            try:
+                return QCEngine.analyze_episode(
+                    path, ep_dir, self.options, self.cancel_controller, progress_cb=_cb
+                )
+            finally:
+                with prog_lock:
+                    ep_frac[fname] = 1.0
+                    ep_stage.pop(fname, None)
 
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futs = {pool.submit(_process_one, p): p for p in self.files}
@@ -248,7 +350,7 @@ class QCWorker(QThread):
                     self.log_message.emit(f"⏹ {fname} cancelado.")
                 except Exception as exc:
                     self.log_message.emit(f"✗ Erro em {fname}: {exc}")
-                self.progress_changed.emit(done, total, f"Processados {done}/{total} — {fname}")
+                _emit_overall()
 
         results.sort(key=lambda r: _natural_key(r.file_name))
         wa_text = ReportGenerator.generate_whatsapp_text(results, self.batch_title)
@@ -268,14 +370,120 @@ class QCWorker(QThread):
 
 
 # ---------------------------------------------------------------------------
+# Splash / Onboarding Dialog (100% parity with macOS IntroOnboardingView)
+# ---------------------------------------------------------------------------
+
+class IntroDialog(QDialog):
+    def __init__(self, parent: MainWindow) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Bem-vindo ao NovelaQC v{APP_VERSION}")
+        self.setFixedWidth(570)
+        self.open_settings_requested = False
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 22, 24, 20)
+        lay.setSpacing(14)
+
+        # Header with prominent Developer credit
+        hdr = QVBoxLayout()
+        hdr.setSpacing(4)
+
+        title = QLabel(f"NovelaQC  v{APP_VERSION}")
+        title.setStyleSheet("font-size: 22px; font-weight: 800; color: #FFFFFF;")
+        hdr.addWidget(title)
+
+        sub = QLabel("Controle de Qualidade (QC) Frame-Perfect para Novelas Verticais — Windows")
+        sub.setStyleSheet("font-size: 12.5px; color: #9DA3B8;")
+        hdr.addWidget(sub)
+
+        dev_pill = QLabel("  ★  Desenvolvido por Marcos Mondoni  ")
+        dev_pill.setStyleSheet(
+            "background-color: #262244; color: #9CF2C4; border: 1px solid #6D4AFF; "
+            "border-radius: 6px; padding: 4px 10px; font-size: 12.5px; font-weight: 700; margin-top: 4px;"
+        )
+        dev_pill.setFixedHeight(28)
+        dev_row = QHBoxLayout()
+        dev_row.addWidget(dev_pill)
+        dev_row.addStretch(1)
+        hdr.addLayout(dev_row)
+        lay.addLayout(hdr)
+
+        sep1 = QFrame()
+        sep1.setFrameShape(QFrame.HLine)
+        sep1.setStyleSheet("color: #2B2E3E;")
+        lay.addWidget(sep1)
+
+        # Offline features
+        lbl_off = QLabel("🎬  O que já funciona 100% offline (sem API Key):")
+        lbl_off.setStyleSheet("font-size: 13.5px; font-weight: 700; color: #FFFFFF;")
+        lay.addWidget(lbl_off)
+
+        txt_off = QLabel(
+            "• Detecta Media Pending / Media Offline, Black no export e Flash frames (frame a frame).\n"
+            "• Detecta silêncios, suspeitas de plano sem cor (Log) e erros básicos de ortografia via OCR.\n"
+            "• Gera Relatório PDF completo (A4) + Texto pronto para WhatsApp + Grades visuais."
+        )
+        txt_off.setWordWrap(True)
+        txt_off.setStyleSheet("color: #B4BACB; font-size: 12px; padding-left: 16px; line-height: 1.4;")
+        lay.addWidget(txt_off)
+
+        # Gemini AI features
+        lbl_ai = QLabel("✨  Como deixar a revisão no nível máximo (com IA Gemini):")
+        lbl_ai.setStyleSheet("font-size: 13.5px; font-weight: 700; color: #FFB74D; margin-top: 4px;")
+        lay.addWidget(lbl_ai)
+
+        txt_ai = QLabel(
+            "1. Arraste ou anexe o Roteiro oficial (.pdf ou .txt) — usado como guia de contexto e grafia de nomes.\n"
+            "2. Adicione sua Gemini API Key em \"Configurações\" — o app ouve o áudio completo de cada episódio e pega:\n"
+            "   • Voz do diretor vazando no set (comandos, deixas, voz-guia e efeitos feitos com a boca) — ignorando grunhidos naturais dos atores.\n"
+            "   • Qualquer legenda queimada que não bate com o que foi realmente falado no áudio (inversões de sentido, nomes trocados, falas sem legenda)."
+        )
+        txt_ai.setWordWrap(True)
+        txt_ai.setStyleSheet("color: #C4C9D9; font-size: 12px; padding-left: 16px; line-height: 1.4;")
+        lay.addWidget(txt_ai)
+
+        btn_aistudio = QPushButton("🔗 Obter chave Gemini grátis no Google AI Studio (aistudio.google.com/apikey)")
+        btn_aistudio.setObjectName("LinkBtn")
+        btn_aistudio.setCursor(Qt.PointingHandCursor)
+        btn_aistudio.clicked.connect(lambda: QDesktopServices.openUrl(QUrl("https://aistudio.google.com/apikey")))
+        lay.addWidget(btn_aistudio)
+
+        sep2 = QFrame()
+        sep2.setFrameShape(QFrame.HLine)
+        sep2.setStyleSheet("color: #2B2E3E;")
+        lay.addWidget(sep2)
+
+        # Bottom controls
+        bottom = QHBoxLayout()
+        self.chk_hide = QCheckBox("Não mostrar esta tela ao abrir")
+        self.chk_hide.setChecked(parent.hide_intro)
+        bottom.addWidget(self.chk_hide)
+        bottom.addStretch(1)
+
+        btn_cfg = QPushButton("⚙ Configurar API Key agora")
+        btn_cfg.clicked.connect(self._go_settings)
+        bottom.addWidget(btn_cfg)
+
+        btn_start = QPushButton("Começar")
+        btn_start.setObjectName("PrimaryBtn")
+        btn_start.clicked.connect(self.accept)
+        bottom.addWidget(btn_start)
+        lay.addLayout(bottom)
+
+    def _go_settings(self) -> None:
+        self.open_settings_requested = True
+        self.accept()
+
+
+# ---------------------------------------------------------------------------
 # Settings Dialog
 # ---------------------------------------------------------------------------
 
 class SettingsDialog(QDialog):
     def __init__(self, parent: MainWindow) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Configurações — NovelaQC")
-        self.setMinimumWidth(480)
+        self.setWindowTitle("Configurações de Auditoria com IA — NovelaQC")
+        self.setMinimumWidth(500)
         self._parent = parent
 
         layout = QVBoxLayout(self)
@@ -284,8 +492,20 @@ class SettingsDialog(QDialog):
 
         self.api_edit = QLineEdit(parent.gemini_api_key)
         self.api_edit.setEchoMode(QLineEdit.PasswordEchoOnEdit)
-        self.api_edit.setPlaceholderText("Cole sua Gemini API Key (Google AI Studio)")
+        self.api_edit.setPlaceholderText("Cole sua chave AIza... aqui")
         form.addRow("Gemini API Key:", self.api_edit)
+
+        link_row = QHBoxLayout()
+        lbl_loc = QLabel("Salva apenas localmente neste PC.")
+        lbl_loc.setStyleSheet("color: #8C92A8; font-size: 11px;")
+        btn_key = QPushButton("Obter chave grátis no Google AI Studio")
+        btn_key.setObjectName("LinkBtn")
+        btn_key.setCursor(Qt.PointingHandCursor)
+        btn_key.clicked.connect(lambda: QDesktopServices.openUrl(QUrl("https://aistudio.google.com/apikey")))
+        link_row.addWidget(lbl_loc)
+        link_row.addStretch(1)
+        link_row.addWidget(btn_key)
+        form.addRow("", link_row)
 
         model_row = QHBoxLayout()
         self.model_combo = QComboBox()
@@ -293,7 +513,7 @@ class SettingsDialog(QDialog):
         for m in parent.available_models:
             self.model_combo.addItem(m)
         self.model_combo.setCurrentText(parent.gemini_model)
-        self.refresh_btn = QPushButton("Atualizar")
+        self.refresh_btn = QPushButton("Listar da minha chave")
         self.refresh_btn.clicked.connect(self._refresh_models)
         model_row.addWidget(self.model_combo, 1)
         model_row.addWidget(self.refresh_btn)
@@ -313,14 +533,6 @@ class SettingsDialog(QDialog):
 
         layout.addLayout(form)
 
-        hint = QLabel(
-            "Dica: Com a API Key preenchida, o NovelaQC usa o Gemini para auditar vazamentos de voz "
-            "do diretor e conferir se as legendas queimadas batem com o áudio falado."
-        )
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color: #9DA3B8; font-size: 11.5px; margin-top: 6px;")
-        layout.addWidget(hint)
-
         btns = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
@@ -336,7 +548,7 @@ class SettingsDialog(QDialog):
         QApplication.processEvents()
         fetched = GeminiAIAuditor.fetch_available_models(key)
         self.refresh_btn.setEnabled(True)
-        self.refresh_btn.setText("Atualizar")
+        self.refresh_btn.setText("Listar da minha chave")
         if not fetched:
             QMessageBox.warning(self, "Gemini API", "Não foi possível listar modelos. Verifique a API Key.")
             return
@@ -399,12 +611,12 @@ class StatCard(QFrame):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle(f"NovelaQC v{APP_VERSION} — Windows")
-        self.resize(1120, 760)
+        self.setWindowTitle(f"NovelaQC v{APP_VERSION} — por Marcos Mondoni")
+        self.resize(1120, 770)
         self.setAcceptDrops(True)
 
         # Persistent settings
-        self.settings = QSettings("Mondoni", "NovelaQC")
+        self.settings = QSettings("MarcosMondoni", "NovelaQC")
         self.gemini_api_key: str = str(self.settings.value("geminiApiKey", ""))
         saved_model = str(self.settings.value("geminiModel", "gemini-flash-latest"))
         if not saved_model or saved_model.startswith(("gemini-2.5", "gemini-2.0", "gemini-1.5")):
@@ -418,6 +630,7 @@ class MainWindow(QMainWindow):
         self.director_name: str = str(self.settings.value("directorName", "Fábio"))
         self.export_audio: bool = self.settings.value("exportAudio", True, type=bool)
         self.export_contact_sheets: bool = self.settings.value("exportContactSheets", True, type=bool)
+        self.hide_intro: bool = self.settings.value("hideIntro", False, type=bool)
 
         # State
         self.selected_files: List[str] = []
@@ -434,6 +647,9 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
 
+        if not self.hide_intro:
+            QTimer.singleShot(150, self._show_intro)
+
     def _build_ui(self) -> None:
         root = QWidget()
         self.setCentralWidget(root)
@@ -449,7 +665,7 @@ class MainWindow(QMainWindow):
         tb_lay.setSpacing(8)
 
         brand = QLabel(f"NovelaQC  v{APP_VERSION}")
-        brand.setStyleSheet("font-size: 16px; font-weight: 700; color: #FFFFFF; margin-right: 8px;")
+        brand.setStyleSheet("font-size: 16px; font-weight: 700; color: #FFFFFF; margin-right: 6px;")
         tb_lay.addWidget(brand)
 
         self.btn_folder = QPushButton("📁 Pasta")
@@ -476,9 +692,13 @@ class MainWindow(QMainWindow):
 
         tb_lay.addStretch(1)
 
-        self.btn_settings = QPushButton("⚙ Configurações")
+        self.btn_settings = QPushButton("⚙ Configurar IA")
         self.btn_settings.clicked.connect(self._open_settings)
         tb_lay.addWidget(self.btn_settings)
+
+        self.btn_help = QPushButton("❓ Guia")
+        self.btn_help.clicked.connect(self._show_intro)
+        tb_lay.addWidget(self.btn_help)
 
         self.btn_about = QPushButton("ℹ Sobre")
         self.btn_about.clicked.connect(self._show_about)
@@ -501,13 +721,17 @@ class MainWindow(QMainWindow):
         # Body container
         body = QWidget()
         body_lay = QVBoxLayout(body)
-        body_lay.setContentsMargins(16, 14, 16, 12)
-        body_lay.setSpacing(12)
+        body_lay.setContentsMargins(16, 12, 16, 10)
+        body_lay.setSpacing(10)
 
-        # Status & progress row
+        # Live Activity + Spinner + Progress Bar
         status_row = QHBoxLayout()
+        status_row.setSpacing(8)
+        self.spinner = SpinnerWidget(20)
+        status_row.addWidget(self.spinner)
+
         self.lbl_status = QLabel("Arraste uma pasta de episódios (.mp4), vídeos ou roteiro (.pdf/.txt) aqui.")
-        self.lbl_status.setStyleSheet("color: #B4BACB;")
+        self.lbl_status.setStyleSheet("color: #DCE0EC; font-weight: 600;")
         status_row.addWidget(self.lbl_status, 1)
 
         self.lbl_ai_badge = QLabel()
@@ -515,10 +739,16 @@ class MainWindow(QMainWindow):
         status_row.addWidget(self.lbl_ai_badge)
         body_lay.addLayout(status_row)
 
+        self.lbl_active_stage = QLabel("")
+        self.lbl_active_stage.setStyleSheet("color: #9DA8D0; font-size: 12px;")
+        self.lbl_active_stage.setVisible(False)
+        body_lay.addWidget(self.lbl_active_stage)
+
         self.progress_bar = QProgressBar()
-        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setRange(0, 1000)
         self.progress_bar.setValue(0)
-        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFormat("%p%")
+        self.progress_bar.setTextVisible(True)
         body_lay.addWidget(self.progress_bar)
 
         # Tabs: QC / PDF / WhatsApp
@@ -530,7 +760,6 @@ class MainWindow(QMainWindow):
         qc_lay.setContentsMargins(10, 10, 10, 10)
         qc_lay.setSpacing(10)
 
-        # Filter stat cards
         cards_row = QHBoxLayout()
         cards_row.setSpacing(10)
         self.card_all = StatCard("all", "Total", "#E8EAF0")
@@ -543,7 +772,6 @@ class MainWindow(QMainWindow):
         self.card_all.set_selected(True)
         qc_lay.addLayout(cards_row)
 
-        # Scroll area for episode cards or drop zone
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll_inner = QWidget()
@@ -554,10 +782,9 @@ class MainWindow(QMainWindow):
         self.scroll.setWidget(self.scroll_inner)
         qc_lay.addWidget(self.scroll, 1)
 
-        # Collapsible live log
         self.log_box = QPlainTextEdit()
         self.log_box.setReadOnly(True)
-        self.log_box.setMaximumHeight(110)
+        self.log_box.setMaximumHeight(105)
         self.log_box.setPlaceholderText("Log de execução aparecerá aqui...")
         self.log_box.setStyleSheet("font-family: Consolas, monospace; font-size: 11.5px; color: #9DA3B8;")
         qc_lay.addWidget(self.log_box)
@@ -625,6 +852,17 @@ class MainWindow(QMainWindow):
 
         body_lay.addWidget(self.tabs, 1)
         main_lay.addWidget(body, 1)
+
+        # Footer credit bar
+        footer = QFrame()
+        footer.setObjectName("FooterBar")
+        f_lay = QHBoxLayout(footer)
+        f_lay.setContentsMargins(14, 5, 14, 5)
+        f_lbl = QLabel(f"NovelaQC v{APP_VERSION}  •  Desenvolvido por Marcos Mondoni")
+        f_lbl.setStyleSheet("color: #7F86A0; font-size: 11.5px; font-weight: 600;")
+        f_lay.addWidget(f_lbl)
+        f_lay.addStretch(1)
+        main_lay.addWidget(footer)
 
         self._render_empty_dropzone()
 
@@ -744,7 +982,6 @@ class MainWindow(QMainWindow):
 
             vlay.addLayout(top)
 
-            # Issues list
             issue_lines: List[tuple[str, str]] = []
             for mp in ep.media_pending:
                 issue_lines.append((f"🔴 [MEDIA PENDING] {mp.start} → {mp.end} — {mp.detail}", "#FF7A85"))
@@ -882,8 +1119,16 @@ class MainWindow(QMainWindow):
         self._render_selected_queue()
 
     # -----------------------------------------------------------------------
-    # Settings & About
+    # Intro, Settings & About
     # -----------------------------------------------------------------------
+
+    def _show_intro(self) -> None:
+        dlg = IntroDialog(self)
+        dlg.exec()
+        self.hide_intro = dlg.chk_hide.isChecked()
+        self.settings.setValue("hideIntro", self.hide_intro)
+        if dlg.open_settings_requested:
+            self._open_settings()
 
     def _open_settings(self) -> None:
         dlg = SettingsDialog(self)
@@ -905,12 +1150,14 @@ class MainWindow(QMainWindow):
         QMessageBox.about(
             self,
             f"Sobre o NovelaQC v{APP_VERSION}",
-            f"<b>NovelaQC v{APP_VERSION} (Windows Portable)</b><br><br>"
-            "Ferramenta de Controle de Qualidade (QC) para novelas verticais.<br>"
-            "• Detecção frame a frame: Media Pending/Offline, Black, Flash Frames, Log/Cor e Silêncios<br>"
-            "• OCR em português integrado (RapidOCR ONNX)<br>"
-            "• Auditoria de Áudio + Legendas + Roteiro via Google Gemini<br>"
-            "• Relatório PDF A4 com evidências visuais + Resumo pronto para WhatsApp",
+            f"<h2>NovelaQC v{APP_VERSION}</h2>"
+            "<p><b>Criado e desenvolvido por Marcos Mondoni</b><br>"
+            "em conjunto com Antigravity (Google DeepMind) ♥</p>"
+            "<p>Controle de Qualidade (QC) técnico frame-perfect para novelas verticais:<br>"
+            "• Media Pending/Offline, Black no export, Flash Frames, Silêncios e Cor/Log<br>"
+            "• OCR em português offline (RapidOCR ONNX)<br>"
+            "• Auditoria IA de Áudio + Legendas × Roteiro (Google Gemini)<br>"
+            "• Relatório PDF A4 com evidências visuais + Resumo para WhatsApp</p>",
         )
 
     # -----------------------------------------------------------------------
@@ -925,6 +1172,10 @@ class MainWindow(QMainWindow):
         self.log_box.clear()
         self.wa_edit.clear()
         self.progress_bar.setValue(0)
+        self.spinner.start()
+        self.lbl_active_stage.setText("Iniciando análise...")
+        self.lbl_active_stage.setVisible(True)
+
         self.btn_start.setVisible(False)
         self.btn_cancel.setVisible(True)
         for b in (self.btn_folder, self.btn_videos, self.btn_script, self.btn_settings):
@@ -954,10 +1205,10 @@ class MainWindow(QMainWindow):
         self.lbl_status.setText("Cancelando lote...")
         self.log_box.appendPlainText("⏹ Cancelamento solicitado...")
 
-    def _on_progress(self, done: int, total: int, msg: str) -> None:
-        pct = int(round((done / max(1, total)) * 100))
-        self.progress_bar.setValue(pct)
-        self.lbl_status.setText(msg)
+    def _on_progress(self, permille: int, headline: str, active_detail: str) -> None:
+        self.progress_bar.setValue(max(0, min(1000, permille)))
+        self.lbl_status.setText(headline)
+        self.lbl_active_stage.setText(f"⏳ Em andamento: {active_detail}")
 
     def _on_episode_done(self, res: EpisodeQCResult) -> None:
         self.results.append(res)
@@ -975,6 +1226,8 @@ class MainWindow(QMainWindow):
         self.pdf_path = pdf_path
         self.txt_path = txt_path
 
+        self.spinner.stop()
+        self.lbl_active_stage.setVisible(False)
         self.btn_start.setVisible(True)
         self.btn_cancel.setVisible(False)
         for b in (self.btn_folder, self.btn_videos, self.btn_script, self.btn_settings):
@@ -997,7 +1250,7 @@ class MainWindow(QMainWindow):
             self.lbl_status.setText(f"QC cancelado ({len(results)} episódios processados).")
         else:
             crit = sum(1 for r in results if r.has_critical)
-            self.progress_bar.setValue(100)
+            self.progress_bar.setValue(1000)
             self.lbl_status.setText(
                 f"Concluído: {len(results)} episódio(s) | {crit} crítico(s) | Relatório salvo em {os.path.basename(out_dir)}"
             )
@@ -1022,15 +1275,21 @@ def main() -> None:
     app.setStyleSheet(DARK_QSS)
     app.setApplicationName("NovelaQC")
 
-    # Load bundled icon if present
-    base = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
-    for ico in (os.path.join(base, "novelaqc.ico"), os.path.join(base, "_internal", "novelaqc.ico")):
-        if os.path.isfile(ico):
-            app.setWindowIcon(QIcon(ico))
-            break
+    ico = _find_asset("novelaqc.ico")
+    if ico:
+        app.setWindowIcon(QIcon(ico))
 
     win = MainWindow()
     win.show()
+
+    # Close PyInstaller native --onefile splash screen as soon as main window is visible
+    try:
+        import pyi_splash  # type: ignore
+
+        pyi_splash.close()
+    except Exception:
+        pass
+
     sys.exit(app.exec())
 
 

@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -40,12 +40,19 @@ def _app_base_dir() -> str:
 
 def find_binary(name: str) -> str:
     exe = f"{name}.exe" if os.name == "nt" else name
+    meipass = getattr(sys, "_MEIPASS", None)
     base = _app_base_dir()
-    candidates = [
+    candidates = []
+    if meipass:
+        candidates.extend([
+            os.path.join(meipass, "bin", exe),
+            os.path.join(meipass, exe),
+        ])
+    candidates.extend([
         os.path.join(base, "bin", exe),
         os.path.join(base, "_internal", "bin", exe),
         os.path.join(base, exe),
-    ]
+    ])
     for c in candidates:
         if os.path.isfile(c):
             return c
@@ -270,25 +277,52 @@ class QCEngine:
         output_dir: str,
         options: QCOptions,
         cancel_controller: Optional[CancelController] = None,
+        progress_cb: Optional[Callable[[str, float], None]] = None,
     ) -> EpisodeQCResult:
         if cancel_controller and cancel_controller.is_cancelled:
             raise InterruptedError("Cancelado")
 
+        def _emit(stage: str, frac: float) -> None:
+            if progress_cb is not None:
+                try:
+                    progress_cb(stage, max(0.0, min(1.0, frac)))
+                except Exception:
+                    pass
+
         t0 = time.time()
         os.makedirs(output_dir, exist_ok=True)
+        _emit("Lendo metadados...", 0.03)
         orig_w, orig_h, fps, duration = probe_video(video_path)
+        est_frames = max(1, int(round(duration * fps)))
 
         # 1. Frame-by-frame video analysis
-        frames = QCEngine._analyze_video_frames(video_path, orig_w, orig_h, fps, cancel_controller)
+        _emit("Analisando vídeo frame a frame (0%)...", 0.06)
+        frames = QCEngine._analyze_video_frames(
+            video_path, orig_w, orig_h, fps, cancel_controller,
+            est_frames=est_frames,
+            on_frame=lambda idx: _emit(
+                f"Analisando vídeo ({min(99, int(idx * 100 / est_frames))}%)...",
+                0.06 + 0.44 * min(1.0, idx / est_frames),
+            ),
+        )
         if cancel_controller and cancel_controller.is_cancelled:
             raise InterruptedError("Cancelado")
 
         # 2. Sequential OCR for subtitles + Media Pending text confirmation
-        subs, mp_ocr_times = QCEngine._run_sequential_ocr(video_path, orig_w, orig_h, 0.65, cancel_controller)
+        _emit("Extraindo legendas (OCR)...", 0.52)
+        est_samples = max(1, int(duration / 0.65))
+        subs, mp_ocr_times = QCEngine._run_sequential_ocr(
+            video_path, orig_w, orig_h, 0.65, cancel_controller,
+            on_sample=lambda s_idx: _emit(
+                f"OCR de legendas ({min(99, int(s_idx * 100 / est_samples))}%)...",
+                0.52 + 0.22 * min(1.0, s_idx / est_samples),
+            ),
+        )
         if cancel_controller and cancel_controller.is_cancelled:
             raise InterruptedError("Cancelado")
 
         # 3. Audio analysis
+        _emit("Analisando áudio e silêncios...", 0.76)
         audio_windows = QCEngine._analyze_audio(video_path, cancel_controller)
         if cancel_controller and cancel_controller.is_cancelled:
             raise InterruptedError("Cancelado")
@@ -515,6 +549,7 @@ class QCEngine:
         shots_color_path: Optional[str] = None
         suspects_path: Optional[str] = None
         if options.export_contact_sheets:
+            _emit("Gerando contact sheets...", 0.82)
             shot_items = []
             for sh in [s for s in shots if not s["isBlack"] and (s["eF"] - s["sF"]) >= 5][:60]:
                 tag = "MP" if sh["isMP"] else f"S{sh['id']:02d}"
@@ -546,6 +581,7 @@ class QCEngine:
         audio_out_path: Optional[str] = None
         needs_ai = bool(options.gemini_api_key.strip())
         if options.export_audio or needs_ai:
+            _emit("Exportando áudio...", 0.88)
             aud_u = os.path.join(output_dir, "audio.m4a")
             if QCEngine._export_audio_m4a(video_path, aud_u, cancel_controller):
                 audio_out_path = aud_u
@@ -568,6 +604,8 @@ class QCEngine:
             elif 0 in options.script_by_episode:
                 ep_script = options.script_by_episode[0]
 
+        if needs_ai:
+            _emit("Auditando áudio + legendas com Gemini AI...", 0.92)
         ai_out = GeminiAIAuditor.audit_episode(
             ep_file_name=os.path.basename(video_path),
             audio_path=audio_out_path,
@@ -627,7 +665,13 @@ class QCEngine:
 
     @staticmethod
     def _analyze_video_frames(
-        video_path: str, orig_w: int, orig_h: int, fps: float, cancel_controller: Optional[CancelController]
+        video_path: str,
+        orig_w: int,
+        orig_h: int,
+        fps: float,
+        cancel_controller: Optional[CancelController],
+        est_frames: int = 1,
+        on_frame: Optional[Callable[[int], None]] = None,
     ) -> List[_FrameStats]:
         scale = 180.0 / max(1, min(orig_w, orig_h))
         dst_w = max(16, (int(round(orig_w * scale)) // 2) * 2)
@@ -704,6 +748,8 @@ class QCEngine:
                     )
                 )
                 idx += 1
+                if on_frame is not None and idx % 30 == 0:
+                    on_frame(idx)
         finally:
             if cancel_controller:
                 cancel_controller.unregister_proc(proc)
@@ -715,7 +761,12 @@ class QCEngine:
 
     @staticmethod
     def _run_sequential_ocr(
-        video_path: str, orig_w: int, orig_h: int, interval: float, cancel_controller: Optional[CancelController]
+        video_path: str,
+        orig_w: int,
+        orig_h: int,
+        interval: float,
+        cancel_controller: Optional[CancelController],
+        on_sample: Optional[Callable[[int], None]] = None,
     ) -> Tuple[List[_SubtitleEntry], List[float]]:
         ocr = _get_ocr()
         if not ocr:
@@ -755,6 +806,8 @@ class QCEngine:
                     break
                 t = sample_idx * interval
                 sample_idx += 1
+                if on_sample is not None and sample_idx % 4 == 0:
+                    on_sample(sample_idx)
                 img = np.frombuffer(buf, dtype=np.uint8).reshape((out_h, out_w, 3))
                 result, _ = ocr(img)
                 if not result:

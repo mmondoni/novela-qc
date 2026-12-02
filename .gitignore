@@ -31,4 +31,6 @@ windows/dist/
 windows/bin/
 windows/*.spec
 windows/*.ico
+windows/splash.png
 *.zip
+*.exe
