@@ -1,0 +1,99 @@
+name: Build Windows Portable (.zip)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "windows/**"
+      - ".github/workflows/build-windows.yml"
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: windows
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "windows/requirements.txt"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Generate Windows app icon
+        run: python make_ico.py
+
+      - name: Download static FFmpeg + FFprobe for Windows
+        run: |
+          New-Item -ItemType Directory -Force -Path bin | Out-Null
+          $zipPath = "ffmpeg.zip"
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath ffmpeg_tmp -Force
+          $ffmpegExe = Get-ChildItem -Path ffmpeg_tmp -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $ffprobeExe = Get-ChildItem -Path ffmpeg_tmp -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+          Copy-Item $ffmpegExe.FullName -Destination "bin\ffmpeg.exe"
+          Copy-Item $ffprobeExe.FullName -Destination "bin\ffprobe.exe"
+          Remove-Item -Recurse -Force ffmpeg_tmp, $zipPath
+          Get-ChildItem bin
+
+      - name: Build NovelaQC.exe with PyInstaller
+        run: |
+          pyinstaller `
+            --onedir `
+            --windowed `
+            --noconfirm `
+            --clean `
+            --name NovelaQC `
+            --icon novelaqc.ico `
+            --collect-data rapidocr_onnxruntime `
+            --add-data "novelaqc.ico;." `
+            --add-binary "bin\ffmpeg.exe;bin" `
+            --add-binary "bin\ffprobe.exe;bin" `
+            app.py
+
+      - name: Verify bundle & create Portable ZIP
+        id: pkg
+        run: |
+          if (-not (Test-Path "dist\NovelaQC\NovelaQC.exe")) {
+            throw "NovelaQC.exe not found!"
+          }
+          $ver = "v1.3.0"
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $ver = $env:GITHUB_REF_NAME
+          }
+          $zipName = "NovelaQC-$ver-Windows-Portable.zip"
+          Compress-Archive -Path "dist\NovelaQC" -DestinationPath "dist\$zipName" -Force
+          $sizeMB = [math]::Round((Get-Item "dist\$zipName").Length / 1MB, 1)
+          Write-Host "Built dist\$zipName ($sizeMB MB)"
+          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Upload Windows Portable ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NovelaQC-Windows-Portable
+          path: windows/dist/${{ steps.pkg.outputs.zip_name }}
+          retention-days: 30
+
+      - name: Attach ZIP to GitHub Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload ${{ github.ref_name }} "dist\${{ steps.pkg.outputs.zip_name }}" --clobber

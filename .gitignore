@@ -24,3 +24,11 @@ v2_subs/
 *.m4a
 __pycache__/
 *.pyc
+
+# Windows build artifacts
+windows/build/
+windows/dist/
+windows/bin/
+windows/*.spec
+windows/*.ico
+*.zip
